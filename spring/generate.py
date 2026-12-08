@@ -67,20 +67,27 @@ def interpolation_generate(query_prompt, buffer_texts, system_prompt, tokenizer,
     ids_v = ids_v[:, -max_input_len:].contiguous()
     ids_r = ids_r[:, -max_input_len:].contiguous()
 
-    # left-pad to a common length so both streams share cache positions
+    # left-pad to a common length so both streams share cache positions; the attention masks
+    # keep the pad tokens out of attention (pad_token is EOS here, so generate cannot infer them)
     L = max(ids_v.shape[1], ids_r.shape[1])
     pad_id = tokenizer.pad_token_id or tokenizer.eos_token_id
+    mask_v, mask_r = torch.ones_like(ids_v), torch.ones_like(ids_r)
     if ids_v.shape[1] < L:
+        mask_v = F.pad(mask_v, (L - ids_v.shape[1], 0), value=0).contiguous()
         ids_v = F.pad(ids_v, (L - ids_v.shape[1], 0), value=pad_id).contiguous()
     if ids_r.shape[1] < L:
+        mask_r = F.pad(mask_r, (L - ids_r.shape[1], 0), value=0).contiguous()
         ids_r = F.pad(ids_r, (L - ids_r.shape[1], 0), value=pad_id).contiguous()
+    # positions count real tokens only, as model.generate does for left-padded input
+    pos_v = (mask_v.cumsum(-1) - 1).clamp(min=0)
+    pos_r = (mask_r.cumsum(-1) - 1).clamp(min=0)
 
     generation_config["max_new_tokens"] = max(1, min(want_new, effective_ctx - L - 1))
 
     if lam <= 1e-8 or lam >= 1.0 - 1e-8:
-        input_ids = ids_v if lam <= 1e-8 else ids_r
+        input_ids, attention_mask = (ids_v, mask_v) if lam <= 1e-8 else (ids_r, mask_r)
         with torch.no_grad():
-            out = model.generate(input_ids=input_ids, **generation_config)
+            out = model.generate(input_ids=input_ids, attention_mask=attention_mask, **generation_config)
         return tokenizer.decode(out[0, input_ids.shape[1]:], skip_special_tokens=True).strip()
 
     cache_v, cache_r = DynamicCache(), DynamicCache()
@@ -93,8 +100,10 @@ def interpolation_generate(query_prompt, buffer_texts, system_prompt, tokenizer,
     try:
         with torch.no_grad(), sdpa_ctx:
             pos = torch.arange(L, device=device, dtype=torch.long)
-            out_v = model(input_ids=ids_v, use_cache=True, past_key_values=cache_v, cache_position=pos)
-            out_r = model(input_ids=ids_r, use_cache=True, past_key_values=cache_r, cache_position=pos)
+            out_v = model(input_ids=ids_v, attention_mask=mask_v, position_ids=pos_v,
+                          use_cache=True, past_key_values=cache_v, cache_position=pos)
+            out_r = model(input_ids=ids_r, attention_mask=mask_r, position_ids=pos_r,
+                          use_cache=True, past_key_values=cache_r, cache_position=pos)
             mix = (1.0 - lam) * F.softmax(out_v.logits[:, -1, :], dim=-1) + lam * F.softmax(out_r.logits[:, -1, :], dim=-1)
             next_tok = torch.argmax(mix, dim=-1).view(1, 1)
             penalised = torch.zeros(mix.shape[-1], dtype=torch.bool, device=mix.device)
@@ -109,8 +118,12 @@ def interpolation_generate(query_prompt, buffer_texts, system_prompt, tokenizer,
                     print(f"[INFO] sliding-window limit reached at position {cur}; stopping.")
                     break
                 pos = torch.tensor([cur], device=device, dtype=torch.long)
-                out_v = model(input_ids=next_tok, use_cache=True, past_key_values=cache_v, cache_position=pos)
-                out_r = model(input_ids=next_tok, use_cache=True, past_key_values=cache_r, cache_position=pos)
+                one = mask_v.new_ones(1, 1)
+                mask_v, mask_r = torch.cat([mask_v, one], dim=1), torch.cat([mask_r, one], dim=1)
+                out_v = model(input_ids=next_tok, attention_mask=mask_v, position_ids=mask_v.sum(-1, keepdim=True) - 1,
+                              use_cache=True, past_key_values=cache_v, cache_position=pos)
+                out_r = model(input_ids=next_tok, attention_mask=mask_r, position_ids=mask_r.sum(-1, keepdim=True) - 1,
+                              use_cache=True, past_key_values=cache_r, cache_position=pos)
                 mix = (1.0 - lam) * F.softmax(out_v.logits[:, -1, :], dim=-1) + lam * F.softmax(out_r.logits[:, -1, :], dim=-1)
                 if rep_penalty > 1.0:
                     # each already-generated token divided once (same values as a per-token loop)
@@ -123,7 +136,7 @@ def interpolation_generate(query_prompt, buffer_texts, system_prompt, tokenizer,
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         with torch.no_grad():
-            out = model.generate(input_ids=ids_r, **generation_config)
+            out = model.generate(input_ids=ids_r, attention_mask=mask_r[:, :ids_r.shape[1]], **generation_config)
         return tokenizer.decode(out[0, ids_r.shape[1]:], skip_special_tokens=True).strip()
 
     del cache_v, cache_r
